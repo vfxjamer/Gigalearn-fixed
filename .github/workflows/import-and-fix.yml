@@ -1,0 +1,188 @@
+name: Import upstream and apply fixes
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import-and-fix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Import upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/gigalearn-upstream
+          git clone --depth 1 https://github.com/ZealanL/GigaLearnCPP-Leak.git /tmp/gigalearn-upstream
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
+          cp -a /tmp/gigalearn-upstream/. .
+
+      - name: Apply bug fixes
+        shell: python
+        run: |
+          from pathlib import Path
+          import re
+
+          root = Path('.')
+
+          def find_one(needle):
+              hits = []
+              for p in root.rglob('*'):
+                  if p.is_file() and '.git' not in p.parts:
+                      try:
+                          s = p.read_text(encoding='utf-8')
+                      except (UnicodeDecodeError, OSError):
+                          continue
+                      if needle in s:
+                          hits.append(p)
+              if len(hits) != 1:
+                  raise RuntimeError(f'{needle!r}: expected 1 file, found {hits}')
+              return hits[0]
+
+          # 1) PPO: consume the actual batch size returned by ExperienceBuffer.
+          #    This fixes overbatching silently dropping the tail of an oversized batch.
+          p = find_one('GetAllBatchesShuffled(config.batchSize, config.overbatching)')
+          s = p.read_text(encoding='utf-8')
+          old = 'float batchSizeRatio = (stop - start) / (float)config.batchSize;'
+          new = 'float batchSizeRatio = (stop - start) / (float)batchActs.size(0);'
+          if old not in s:
+              raise RuntimeError('PPO batchSizeRatio pattern not found')
+          s = s.replace(old, new, 1)
+          old_cpu = 'fnRunMinibatch(0, config.batchSize);'
+          new_cpu = 'fnRunMinibatch(0, (int)batchActs.size(0));'
+          if old_cpu not in s:
+              raise RuntimeError('PPO CPU minibatch pattern not found')
+          s = s.replace(old_cpu, new_cpu, 1)
+          old_gpu = '''for (int mbs = 0; mbs < config.batchSize; mbs += config.miniBatchSize) {
+\t\t\t\t\tint start = mbs;
+\t\t\t\t\tint stop = start + config.miniBatchSize;
+\t\t\t\t\tfnRunMinibatch(start, stop);
+\t\t\t\t}'''
+          new_gpu = '''for (int mbs = 0; mbs < (int)batchActs.size(0); mbs += config.miniBatchSize) {
+\t\t\t\t\tint start = mbs;
+\t\t\t\t\tint stop = std::min(start + config.miniBatchSize, (int)batchActs.size(0));
+\t\t\t\t\tfnRunMinibatch(start, stop);
+\t\t\t\t}'''
+          if old_gpu not in s:
+              raise RuntimeError('PPO GPU minibatch pattern not found')
+          s = s.replace(old_gpu, new_gpu, 1)
+          p.write_text(s, encoding='utf-8')
+
+          # 2) Entropy: avoid 0/0 and division-by-zero when <=1 actions are valid.
+          p = find_one('entropy /= actionMasks.to(torch::kFloat32).sum(-1).log();')
+          s = p.read_text(encoding='utf-8')
+          old = '''\t\tentropy /= actionMasks.to(torch::kFloat32).sum(-1).log();'''
+          new = '''\t\tauto validActionCount = actionMasks.to(torch::kFloat32).sum(-1);
+\t\tauto validActionLog = validActionCount.clamp_min(2).log();
+\t\tentropy = torch::where(
+\t\t\tvalidActionCount > 1,
+\t\t\tentropy / validActionLog,
+\t\t\ttorch::zeros_like(entropy)
+\t\t);'''
+          if old not in s:
+              raise RuntimeError('entropy masking pattern not found')
+          s = s.replace(old, new, 1)
+          p.write_text(s, encoding='utf-8')
+
+          # 3) Shared-head LR: when one side is intentionally disabled (LR=0),
+          #    do not freeze the shared head if the other side is still training.
+          for p in root.rglob('*.cpp'):
+              if '.git' in p.parts:
+                  continue
+              try:
+                  s = p.read_text(encoding='utf-8')
+              except UnicodeDecodeError:
+                  continue
+              if 'shared_head' in s and 'SetOptimLR' in s and 'policyLR' in s and 'criticLR' in s:
+                  lines = s.splitlines(True)
+                  changed = False
+                  for i, line in enumerate(lines):
+                      if 'shared_head' in line and 'SetOptimLR' in line and 'policyLR' in line and 'criticLR' in line:
+                          indent = line[:len(line)-len(line.lstrip())]
+                          lines[i] = indent + 'float sharedHeadLR = policyLR != 0 ? (criticLR != 0 ? std::min(policyLR, criticLR) : policyLR) : criticLR;\n'
+                          lines.insert(i + 1, indent + 'models["shared_head"]->SetOptimLR(sharedHeadLR);\n')
+                          changed = True
+                          break
+                  if changed:
+                      p.write_text(''.join(lines), encoding='utf-8')
+                      break
+          else:
+              raise RuntimeError('shared-head SetOptimLR code not found')
+
+          # 4) GAE: reward clipping report must be zero when reward standardization
+          #    (and therefore clipping) is disabled, rather than falsely reporting 100%.
+          for p in root.rglob('*.cpp'):
+              if '.git' in p.parts:
+                  continue
+              try:
+                  s = p.read_text(encoding='utf-8')
+              except UnicodeDecodeError:
+                  continue
+              if 'outRewClipPortion' in s:
+                  s2 = re.sub(
+                      r'outRewClipPortion\s*=\s*\(totalRew\s*-\s*totalClippedRew\)\s*/\s*RS_MAX\(totalRew,\s*1e-7f\);',
+                      'outRewClipPortion = returnStd > 0 ? (totalRew - totalClippedRew) / RS_MAX(totalRew, 1e-7f) : 0;',
+                      s,
+                      count=1,
+                  )
+                  if s2 == s:
+                      raise RuntimeError(f'GAE clipping-report expression not found in {p}')
+                  p.write_text(s2, encoding='utf-8')
+                  break
+          else:
+              raise RuntimeError('GAE outRewClipPortion not found')
+
+          # 5) Model lifetime: Model owns a raw optimizer pointer, so delete it.
+          p = find_one('virtual ~Model() = default;')
+          s = p.read_text(encoding='utf-8')
+          old = '\t\tvirtual ~Model() = default;'
+          new = '''\t\tvirtual ~Model() {
+\t\t\tdelete optim;
+\t\t\toptim = nullptr;
+\t\t}'''
+          if old not in s:
+              raise RuntimeError('Model destructor pattern not found')
+          s = s.replace(old, new, 1)
+          p.write_text(s, encoding='utf-8')
+
+          # 6) CMake: fix malformed header globs.
+          for p in root.rglob('CMakeLists.txt'):
+              if '.git' in p.parts:
+                  continue
+              s = p.read_text(encoding='utf-8')
+              s2 = s.replace('"libsrc/.h"', '"libsrc/*.h"').replace('"libsrc/.hpp"', '"libsrc/*.hpp"')
+              if s2 != s:
+                  p.write_text(s2, encoding='utf-8')
+
+      - name: Verify fixes are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -R "batchActs.size(0)" GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
+          grep -R "validActionCount" GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
+          grep -R "virtual ~Model()" GigaLearnCPP/src/private/GigaLearnCPP/Util/Models.h
+          grep -R 'libsrc/\*\.h' -n CMakeLists.txt */CMakeLists.txt 2>/dev/null || true
+          grep -R "outRewClipPortion" -n GigaLearnCPP/src | head
+
+      - name: Commit imported source and fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git commit -m "fix: import GigaLearnCPP and patch PPO bugs"
+          git push origin HEAD
